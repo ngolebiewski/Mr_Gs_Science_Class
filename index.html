@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>States of Matter</title>
+
+<style>
+  /* Page colors (the demo canvas itself is always black on white, like paper) */
+  :root {
+    --bg: #fff;
+    --fg: #000;
+    box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #111; --fg: #f2f2f2; }
+  }
+  :root[data-theme="dark"] { --bg: #111; --fg: #f2f2f2; }
+  html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+
+  body {
+    margin: 0;
+    padding: 16px;
+    display: flex;
+    justify-content: center;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  #wrap { width: 100%; max-width: 1000px; }
+  h1 { font-size: 1.2rem; margin: 0 0 4px; }
+  p  { margin: 0 0 12px; font-size: .9rem; opacity: .75; }
+
+  canvas {
+    display: block;
+    width: 100%;               /* scales to fit the screen; drawing code uses fixed 900x480 units */
+    background: #fff;
+    border: 3px solid #000;
+    touch-action: manipulation;
+  }
+
+  .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  button {
+    font: inherit; font-weight: 600;
+    padding: 10px 18px;
+    border: 3px solid var(--fg);
+    border-radius: 0;
+    background: var(--bg);
+    color: var(--fg);
+    cursor: pointer;
+  }
+  button:disabled { opacity: .35; cursor: default; }
+  button.on { background: var(--fg); color: var(--bg); }   /* hammer is picked up */
+  #status { font-size: .95rem; }
+</style>
+</head>
+
+<body>
+<div id="wrap">
+  <h1>Solid, liquid, gas</h1>
+  <p>Sketch the molecules in each box. Then smash the glass and sketch what happens.</p>
+
+  <canvas id="stage"></canvas>
+
+  <div class="bar">
+    <button id="startBtn">Start</button>
+    <button id="hammerBtn" disabled>Pick up hammer</button>
+    <span id="status"></span>
+  </div>
+</div>
+
+<!-- planck.js is a JavaScript port of Box2D (the physics engine) -->
+<script src="https://cdn.jsdelivr.net/npm/planck@1.0.0/dist/planck.min.js"></script>
+
+<script>
+/* ==========================================================================
+   STATES OF MATTER DEMO
+   Three separate Box2D "worlds" (solid, liquid, gas), drawn side by side.
+
+   Units: Box2D works in METERS, the canvas works in PIXELS.
+   We convert with PIXELS_PER_METER whenever we talk to the physics engine.
+   ========================================================================== */
+
+// ---------- Settings you might want to tweak ----------
+const PIXELS_PER_METER = 30;
+const STAGE_W   = 900;      // canvas width in drawing units (3 panels of 300)
+const STAGE_H   = 480;      // canvas height
+const PANEL_W   = 300;      // width of one panel (solid / liquid / gas)
+const FLOOR_Y   = 440;      // y position of the table the boxes sit on
+const LABEL_H   = 50;       // height of the label strip at the top ("SOLID" etc.)
+const MOL_R     = 9;        // molecule radius in pixels
+const GRAVITY   = 25;       // downward pull (m/s^2)
+const GAS_SPEED = 11;       // constant speed of gas molecules (m/s)
+const RESET_AFTER_MS = 8000;      // how long after a smash before everything resets
+const CRACK_TIME = 0.3;           // seconds the crack takes to grow before the glass falls
+const HAMMER_TILT = 0.96;         // hammer's resting angle (radians, about 55 degrees)
+
+// The glass box (pixels, relative to the left edge of its panel)
+const BOX = { x: 50, y: 240, w: 200, h: 200, thick: 6 };
+
+// ---------- Short helpers ----------
+const pl = planck;
+const Vec = pl.Vec2;
+const toMeters = px => px / PIXELS_PER_METER;
+const random = (min, max) => min + Math.random() * (max - min);
+
+// ---------- Canvas setup ----------
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const dpr = Math.min(window.devicePixelRatio || 1, 2);   // sharper drawing on high-res screens
+canvas.width  = STAGE_W * dpr;
+canvas.height = STAGE_H * dpr;
+
+// ---------- Buttons ----------
+const startBtn  = document.getElementById('startBtn');
+const hammerBtn = document.getElementById('hammerBtn');
+const statusEl  = document.getElementById('status');
+
+// ---------- Things that change while the demo runs ----------
+let panels = [];          // the three panels: solid, liquid, gas
+let mode = 'static';      // 'static' = frozen, 'run' = simulation running
+let hammerOn = false;     // is the hammer picked up?
+let pointer = null;       // where the mouse / finger is, in drawing units
+let swing = null;         // the hammer swing in progress (or null)
+let resetAt = 0;          // time (ms) when everything should reset, 0 = not scheduled
+
+
+/* ==========================================================================
+   BUILDING THE PHYSICS
+   ========================================================================== */
+
+// Make one molecule: a small circle that bounces off things.
+function makeMolecule(world, x, y, type) {
+  const isGas = (type === 'gas');
+  const isLiquid = (type === 'liquid');
+
+  const body = world.createBody({
+    type: 'dynamic',
+    position: Vec(toMeters(x), toMeters(y)),
+    linearDamping: isLiquid ? 0.1 : 0,   // a little drag so liquid doesn't speed up forever
+    bullet: isGas,                       // fast movers get extra-careful collision checks
+    gravityScale: isGas ? 0 : 1,         // gas ignores gravity (a standard simplification)
+    fixedRotation: true,
+  });
+
+  body.createFixture(new pl.Circle(toMeters(MOL_R)), {
+    density: 1,
+    friction: (isGas || isLiquid) ? 0 : 0.05,   // slippery, so liquid glides
+    restitution: isGas ? 1 : 0.05,              // gas bounces perfectly, others barely bounce
+    filterCategoryBits: 4,    // "I am a molecule"
+    filterMaskBits: 5,        // "I only collide with walls (1) and other molecules (4)"
+  });
+
+  body.home = { x, y };       // remembered so solid molecules can spring back to their spot
+  body.heading = random(0, Math.PI * 2);   // direction of the liquid's jiggle (wanders over time)
+  return body;
+}
+
+// Build one panel: its own physics world, room, glass box, and molecules.
+function makePanel(type) {
+  const world = new pl.World({ gravity: Vec(0, GRAVITY), allowSleep: false });
+
+  // The "room": floor, left wall, right wall, and a ceiling just under the label strip.
+  // Each entry is [centerX, centerY, halfWidth, halfHeight] in pixels.
+  const room = world.createBody();
+  [
+    [PANEL_W / 2, FLOOR_Y + 20, 170, 20],               // floor
+    [-20, STAGE_H / 2, 20, STAGE_H],                    // left wall
+    [PANEL_W + 20, STAGE_H / 2, 20, STAGE_H],           // right wall
+    [PANEL_W / 2, LABEL_H - 20, 170, 20],               // ceiling
+  ].forEach(([cx, cy, hx, hy]) => {
+    room.createFixture(new pl.Box(toMeters(hx), toMeters(hy), Vec(toMeters(cx), toMeters(cy)), 0), { friction: 0.2 });
+  });
+
+  // The glass box: four thin walls (bottom, top, left, right) in one static body.
+  const glass = world.createBody();
+  const { x, y, w, h, thick } = BOX;
+  [
+    [x + w / 2, y + h - thick / 2, w / 2, thick / 2],   // bottom
+    [x + w / 2, y + thick / 2,     w / 2, thick / 2],   // top
+    [x + thick / 2,     y + h / 2, thick / 2, h / 2],   // left
+    [x + w - thick / 2, y + h / 2, thick / 2, h / 2],   // right
+  ].forEach(([cx, cy, hx, hy]) => {
+    glass.createFixture(new pl.Box(toMeters(hx), toMeters(hy), Vec(toMeters(cx), toMeters(cy)), 0), { friction: 0.2 });
+  });
+
+  const panel = { type, world, glass, molecules: [], shards: [], broken: false, crack: null };
+  const innerBottom = y + h - thick;    // y of the inside floor of the box
+
+  if (type === 'solid') {
+    // 6 x 6 grid, evenly spaced: a neat, repeating pattern
+    for (let col = 0; col < 6; col++) {
+      for (let row = 0; row < 6; row++) {
+        panel.molecules.push(makeMolecule(world, 150 + (col - 2.5) * 22, innerBottom - 11 - row * 22, type));
+      }
+    }
+
+  } else if (type === 'liquid') {
+    // 8 x 5 block of molecules, close together
+    for (let col = 0; col < 8; col++) {
+      for (let row = 0; row < 5; row++) {
+        panel.molecules.push(makeMolecule(world, 150 + (col - 3.5) * 19.5, innerBottom - 30 - row * 19, type));
+      }
+    }
+    // Let it settle for a moment so the first picture looks natural, not like a grid
+    for (let i = 0; i < 150; i++) stepPanel(panel);
+
+  } else {
+    // Gas: 10 molecules at random spots (never overlapping), each moving in a random direction
+    let attempts = 0;
+    while (panel.molecules.length < 10 && attempts++ < 500) {
+      const px = random(x + thick + MOL_R + 2, x + w - thick - MOL_R - 2);
+      const py = random(y + thick + MOL_R + 2, y + h - thick - MOL_R - 2);
+
+      const overlaps = panel.molecules.some(o =>
+        Math.hypot(o.getPosition().x * PIXELS_PER_METER - px,
+                   o.getPosition().y * PIXELS_PER_METER - py) < MOL_R * 2.4);
+      if (overlaps) continue;
+
+      const mol = makeMolecule(world, px, py, type);
+      const angle = random(0, Math.PI * 2);
+      mol.setLinearVelocity(Vec(Math.cos(angle) * GAS_SPEED, Math.sin(angle) * GAS_SPEED));
+      panel.molecules.push(mol);
+    }
+  }
+  return panel;
+}
+
+
+/* ==========================================================================
+   MOVING THE MOLECULES (runs 60 times per second)
+   Each state of matter gets its own simple "rule of motion".
+   ========================================================================== */
+function stepPanel(panel) {
+
+  // --- SOLID: each molecule is held to its home spot by an invisible spring,
+  //     plus a tiny random shake. So it vibrates in place but never travels.
+  if (panel.type === 'solid') {
+    for (const mol of panel.molecules) {
+      const pos = mol.getPosition();
+      const vel = mol.getLinearVelocity();
+      const springStrength = 120, drag = 2.5, shake = 5;
+      mol.applyForceToCenter(Vec(
+        springStrength * (toMeters(mol.home.x) - pos.x) - drag * vel.x + random(-shake, shake),
+        springStrength * (toMeters(mol.home.y) - pos.y) - drag * vel.y + random(-shake, shake)
+      ), true);
+    }
+  }
+
+  // --- LIQUID: molecules slide past each other but stick together.
+  //     We (1) slowly tilt gravity back and forth so the liquid sloshes, and
+  //     (2) add a gentle pull between nearby molecules so it holds together.
+  if (panel.type === 'liquid') {
+    panel.time = (panel.time || 0) + 1 / 60;
+
+    // Sloshing only while the glass is intact; after it breaks, gravity is straight down.
+    if (!panel.broken) {
+      const sideways = 11 * Math.sin(panel.time * 1.7) + 6 * Math.sin(panel.time * 2.9 + 1);
+      panel.world.setGravity(Vec(sideways, GRAVITY));
+    }
+
+    // Constant jiggle: liquid molecules never stop moving, and they move with more
+    // energy than solid ones. Each molecule has a "heading" that wanders slowly, and
+    // we push it that way. (A smoothly changing direction looks more natural than
+    // random twitching.)
+    const jiggle = 3;
+    for (const mol of panel.molecules) {
+      mol.heading += random(-0.3, 0.3);
+      mol.applyForceToCenter(Vec(jiggle * Math.cos(mol.heading), jiggle * Math.sin(mol.heading)), true);
+    }
+
+    // Attraction between neighbors: compare every pair of molecules.
+    const stickiness = 3;
+    const positions = panel.molecules.map(m => m.getPosition());
+    for (let i = 0; i < positions.length; i++) {
+      for (let j = i + 1; j < positions.length; j++) {
+        const dx = positions[j].x - positions[i].x;
+        const dy = positions[j].y - positions[i].y;
+        const dist = Math.hypot(dx, dy);
+
+        // Only pull if they're close but not already touching
+        if (dist > toMeters(MOL_R * 2.1) && dist < toMeters(MOL_R * 3.4)) {
+          const fx = stickiness * dx / dist;
+          const fy = stickiness * dy / dist;
+          panel.molecules[i].applyForceToCenter(Vec(fx, fy), true);     // pull i toward j
+          panel.molecules[j].applyForceToCenter(Vec(-fx, -fy), true);   // pull j toward i
+        }
+      }
+    }
+  }
+
+  // --- GAS: no gravity, no sticking. We just keep every molecule at the same
+  //     speed so collisions never slow the gas down.
+  if (panel.type === 'gas') {
+    for (const mol of panel.molecules) {
+      const v = mol.getLinearVelocity();
+      const scale = GAS_SPEED / (Math.hypot(v.x, v.y) || 1);
+      mol.setLinearVelocity(Vec(v.x * scale, v.y * scale));
+    }
+  }
+
+  panel.world.step(1 / 60, 8, 3);   // advance the physics by one frame
+}
+
+
+/* ==========================================================================
+   BREAKING THE GLASS
+   Step 1: hammer lands  -> startCrack() draws cracks growing from the strike
+   Step 2: cracks finish -> shatter() removes the box and drops the glass pieces
+   ========================================================================== */
+
+// Called when the hammer lands at (x, y) in drawing units.
+function hammerHit(x, y) {
+  const index = Math.floor(x / PANEL_W);
+  const panel = panels[index];
+  if (!panel || panel.broken || panel.crack) return;     // nothing to hit, or already cracking
+
+  // Is the strike on (or very near) the glass box?
+  const localX = x - index * PANEL_W;
+  const slack = 14;
+  const onBox = localX > BOX.x - slack && localX < BOX.x + BOX.w + slack &&
+                y      > BOX.y - slack && y      < BOX.y + BOX.h + slack;
+  if (!onBox) return;
+
+  // Keep the crack's starting point inside the box
+  const cx = Math.min(BOX.x + BOX.w - 10, Math.max(BOX.x + 10, localX));
+  const cy = Math.min(BOX.y + BOX.h - 10, Math.max(BOX.y + 10, y));
+
+  // Make 9 jagged lines that spread out from the strike point.
+  // Each line is a list of points: start, then 3 wobbly segments.
+  const lines = [];
+  for (let k = 0; k < 9; k++) {
+    let angle = k * 0.7 + random(-0.3, 0.3);
+    let px = cx, py = cy;
+    const points = [[px, py]];
+    for (let s = 0; s < 3; s++) {
+      angle += random(-0.4, 0.4);
+      const length = random(18, 34);
+      px += Math.cos(angle) * length;
+      py += Math.sin(angle) * length;
+      points.push([px, py]);
+    }
+    lines.push(points);
+  }
+
+  panel.crack = { age: 0, lines };
+  resetAt = performance.now() + RESET_AFTER_MS + CRACK_TIME * 1000;
+}
+
+// Remove the box and turn its walls into 16 falling glass pieces.
+function shatter(panel) {
+  if (panel.broken) return;
+  panel.broken = true;
+  panel.world.destroyBody(panel.glass);
+  panel.world.setGravity(Vec(0, GRAVITY));    // stop the liquid sloshing
+
+  // Cut each of the 4 walls into 4 pieces. Each piece = [centerX, centerY, halfWidth, halfHeight]
+  const { x, y, w, h, thick } = BOX;
+  const pieces = [];
+  const n = 4;
+  for (let i = 0; i < n; i++) {
+    pieces.push([x + (i + 0.5) * w / n, y + h - thick / 2, w / n / 2, thick / 2]);   // bottom
+    pieces.push([x + (i + 0.5) * w / n, y + thick / 2,     w / n / 2, thick / 2]);   // top
+    pieces.push([x + thick / 2,     y + (i + 0.5) * h / n, thick / 2, h / n / 2]);   // left
+    pieces.push([x + w - thick / 2, y + (i + 0.5) * h / n, thick / 2, h / n / 2]);   // right
+  }
+
+  for (const [cx, cy, hx, hy] of pieces) {
+    const body = panel.world.createBody({ type: 'dynamic', position: Vec(toMeters(cx), toMeters(cy)) });
+    body.createFixture(new pl.Box(toMeters(hx), toMeters(hy)), {
+      density: 2, friction: 0.15, restitution: 0.2,
+      filterCategoryBits: 2,   // "I am glass"
+      filterMaskBits: 1,       // "I only hit the floor and walls, never the molecules"
+    });
+    body.setLinearVelocity(Vec(random(-3, 3), random(-2, 0)));                   // small random push
+    body.setAngularVelocity((Math.random() < 0.5 ? -1 : 1) * random(2, 5));      // spin so it topples
+    panel.shards.push({ body, hx, hy });
+  }
+}
+
+// Put everything back to the starting (frozen) state.
+function resetAll() {
+  panels = ['solid', 'liquid', 'gas'].map(makePanel);
+  mode = 'static';
+  hammerOn = false;
+  swing = null;
+  resetAt = 0;
+  startBtn.disabled = false;
+  hammerBtn.disabled = true;
+  hammerBtn.classList.remove('on');
+  canvas.style.cursor = 'default';
+}
+
+
+/* ==========================================================================
+   DRAWING (black and white)
+   ========================================================================== */
+
+// The hammer. (x, y) is the spot the head strikes; angle tilts it.
+function drawHammer(x, y, angle) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#000';
+
+  ctx.fillStyle = '#fff';                  // handle
+  ctx.fillRect(-5, -110, 10, 86);
+  ctx.strokeRect(-5, -110, 10, 86);
+
+  ctx.fillStyle = '#000';                  // head
+  ctx.fillRect(-28, -26, 56, 26);
+  ctx.restore();
+}
+
+// The cracks. crack.age goes from 0 to CRACK_TIME; lines grow as it increases.
+function drawCrack(crack) {
+  const growth = Math.min(1, crack.age / CRACK_TIME);      // 0 -> 1
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = crack.age < 0.08 ? 5 : 2.5;              // thick "flash" at the very start
+
+  for (const points of crack.lines) {
+    const segments = points.length - 1;
+    const reach = growth * segments;                       // how many segments are visible
+
+    ctx.beginPath();
+    ctx.moveTo(points[0][0], points[0][1]);
+    for (let i = 1; i <= segments; i++) {
+      const part = Math.min(1, reach - (i - 1));           // 0..1 of this segment
+      if (part <= 0) break;
+      const a = points[i - 1], b = points[i];
+      ctx.lineTo(a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part);
+    }
+    ctx.stroke();
+  }
+}
+
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, STAGE_W, STAGE_H);
+
+  // Table (the floor), and dashed lines between the three panels
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, FLOOR_Y, STAGE_W, 5);
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([6, 8]);
+  [PANEL_W, 2 * PANEL_W].forEach(x => {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, FLOOR_Y); ctx.stroke();
+  });
+  ctx.setLineDash([]);
+
+  // Draw each panel, clipped so nothing can show up in a neighbor's third
+  panels.forEach((panel, i) => {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(i * PANEL_W, 0, PANEL_W, STAGE_H);
+    ctx.clip();
+    ctx.translate(i * PANEL_W, 0);          // from here on, x = 0 is this panel's left edge
+
+    // Glass box (two nested outlines look like thick glass), plus cracks if hit
+    if (!panel.broken) {
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(BOX.x, BOX.y, BOX.w, BOX.h);
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(BOX.x + BOX.thick, BOX.y + BOX.thick, BOX.w - 2 * BOX.thick, BOX.h - 2 * BOX.thick);
+      if (panel.crack) drawCrack(panel.crack);
+    }
+
+    // Falling glass pieces (white with a black outline)
+    ctx.lineWidth = 2;
+    ctx.fillStyle = '#fff';
+    for (const shard of panel.shards) {
+      const pos = shard.body.getPosition();
+      const w = shard.hx * 2 * PIXELS_PER_METER;
+      const h = shard.hy * 2 * PIXELS_PER_METER;
+      ctx.save();
+      ctx.translate(pos.x * PIXELS_PER_METER, pos.y * PIXELS_PER_METER);
+      ctx.rotate(shard.body.getAngle());
+      ctx.fillRect(-w / 2, -h / 2, w, h);
+      ctx.strokeRect(-w / 2, -h / 2, w, h);
+      ctx.restore();
+    }
+
+    // Molecules: solid black dots
+    ctx.fillStyle = '#000';
+    for (const mol of panel.molecules) {
+      const pos = mol.getPosition();
+      ctx.beginPath();
+      ctx.arc(pos.x * PIXELS_PER_METER, pos.y * PIXELS_PER_METER, MOL_R, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  });
+
+  // Hammer: either mid-swing, or resting at the pointer
+  if (swing) {
+    const t = swing.time;
+    // Angle: swing down fast (first 0.12 s), then lift back up slowly
+    const angle = t < 0.12 ? HAMMER_TILT * (1 - t / 0.12)
+                           : HAMMER_TILT * Math.min(1, (t - 0.12) / 0.3);
+    const lift = 50 * (angle / HAMMER_TILT);       // hammer rises as it tilts back
+    drawHammer(swing.x, swing.y - lift, angle);
+  } else if (hammerOn && pointer) {
+    drawHammer(pointer.x, pointer.y - 50, HAMMER_TILT);
+  }
+
+  // Label strip drawn LAST so nothing (hammer, glass, molecules) can cover it
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, STAGE_W, LABEL_H);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, LABEL_H, STAGE_W, 2);
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  panels.forEach((panel, i) => ctx.fillText(panel.type.toUpperCase(), i * PANEL_W + PANEL_W / 2, 36));
+}
+
+
+/* ==========================================================================
+   BUTTONS AND MOUSE / TOUCH
+   ========================================================================== */
+startBtn.onclick = () => {
+  mode = 'run';
+  startBtn.disabled = true;
+  hammerBtn.disabled = false;
+};
+
+hammerBtn.onclick = () => {
+  hammerOn = !hammerOn;
+  hammerBtn.classList.toggle('on', hammerOn);
+  canvas.style.cursor = hammerOn ? 'none' : 'default';   // hide the arrow; we draw a hammer instead
+};
+
+// Convert a mouse/touch position on screen into drawing units (the canvas may be scaled by CSS)
+function toStagePoint(event) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - r.left) * STAGE_W / r.width,
+    y: (event.clientY - r.top)  * STAGE_H / r.height,
+  };
+}
+canvas.addEventListener('pointermove',  e => { pointer = toStagePoint(e); });
+canvas.addEventListener('pointerleave', () => { pointer = null; });
+canvas.addEventListener('pointerdown',  e => {
+  pointer = toStagePoint(e);
+  // Clicking with the hammer starts a swing (the actual hit lands 0.12 s later)
+  if (hammerOn && mode === 'run' && !swing) {
+    swing = { time: 0, x: pointer.x, y: pointer.y, landed: false };
+  }
+});
+
+
+/* ==========================================================================
+   MAIN LOOP (runs every screen refresh)
+   ========================================================================== */
+let lastTime = performance.now();
+let leftover = 0;          // physics time we owe (physics steps in fixed 1/60 s chunks)
+let lastStatus = '';
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000);   // seconds since last frame (capped)
+  lastTime = now;
+
+  // 1. Advance the physics, only while running
+  if (mode === 'run') {
+    leftover += dt;
+    while (leftover >= 1 / 60) {
+      panels.forEach(stepPanel);
+      leftover -= 1 / 60;
+    }
+  }
+
+  // 2. Hammer swing: when the head lands (0.12 s in), check what it hit
+  if (swing) {
+    swing.time += dt;
+    if (!swing.landed && swing.time >= 0.12) {
+      swing.landed = true;
+      hammerHit(swing.x, swing.y);
+    }
+    if (swing.time > 0.45) swing = null;
+  }
+
+  // 3. Grow cracks; when finished, break the glass
+  panels.forEach(panel => {
+    if (panel.crack) {
+      panel.crack.age += dt;
+      if (panel.crack.age >= CRACK_TIME) {
+        panel.crack = null;
+        shatter(panel);
+      }
+    }
+  });
+
+  // 4. Auto-reset a little while after a smash
+  if (resetAt && now >= resetAt) resetAll();
+
+  // 5. Status message next to the buttons
+  let message;
+  if (resetAt)              message = 'Resetting in ' + Math.ceil((resetAt - now) / 1000) + 's';
+  else if (mode === 'static') message = 'Press Start';
+  else if (hammerOn)        message = 'Click a glass box to smash it';
+  else                      message = 'Pick up the hammer';
+  if (message !== lastStatus) { statusEl.textContent = message; lastStatus = message; }
+
+  draw();
+  requestAnimationFrame(frame);
+}
+
+resetAll();                      // build the starting scene
+requestAnimationFrame(frame);    // start the loop
+</script>
+</body>
+</html>
